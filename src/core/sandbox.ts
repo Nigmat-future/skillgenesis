@@ -1,0 +1,288 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import { execSync, exec } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execAsync = promisify(exec);
+
+// ============================================================================
+// Sandbox — isolated execution environment for skills
+// ============================================================================
+
+export interface SandboxConfig {
+  enabled: boolean;
+  workDir: string;
+  maxMemoryMb: number;
+  maxDurationMs: number;
+  networkAllowed: boolean;
+  writablePaths: string[];
+}
+
+export interface SandboxResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+  output?: unknown;
+}
+
+const DEFAULT_SANDBOX_CONFIG: SandboxConfig = {
+  enabled: process.env.SANDBOX_ENABLED === 'true',
+  workDir: path.join(os.tmpdir(), 'evolving-agent-sandbox'),
+  maxMemoryMb: 512,
+  maxDurationMs: 30_000,
+  networkAllowed: false,
+  writablePaths: [],
+};
+
+export class Sandbox {
+  private config: SandboxConfig;
+  private initialized: boolean = false;
+
+  constructor(config?: Partial<SandboxConfig>) {
+    this.config = { ...DEFAULT_SANDBOX_CONFIG, ...config };
+  }
+
+  /** Initialize sandbox — create temp workspace */
+  async init(): Promise<void> {
+    if (!this.config.enabled) {
+      console.log('⚠️  Sandbox disabled — skills run without isolation');
+      this.initialized = true;
+      return;
+    }
+
+    // Create workspace directory
+    if (!fs.existsSync(this.config.workDir)) {
+      fs.mkdirSync(this.config.workDir, { recursive: true });
+    }
+
+    this.initialized = true;
+    console.log(`🔒 Sandbox initialized at ${this.config.workDir}`);
+  }
+
+  /** Run code in sandbox */
+  async run(
+    code: string,
+    input: Record<string, unknown>,
+    options?: { timeoutMs?: number; env?: Record<string, string> },
+  ): Promise<SandboxResult> {
+    if (!this.initialized) await this.init();
+    const startTime = Date.now();
+    const timeout = options?.timeoutMs ?? this.config.maxDurationMs;
+
+    if (!this.config.enabled) {
+      // No sandbox — run directly (for development only)
+      return this.runDirect(code, input);
+    }
+
+    // For sandboxed execution, we write the code to a file and run it in Node.js
+    // with resource limits via a wrapper
+    const scriptPath = path.join(this.config.workDir, `skill-${Date.now()}.mjs`);
+    const wrapperCode = this.wrapCode(code, input);
+    
+    try {
+      fs.writeFileSync(scriptPath, wrapperCode);
+
+      const env = {
+        ...process.env,
+        ...options?.env,
+        NODE_OPTIONS: `--max-old-space-size=${this.config.maxMemoryMb}`,
+      };
+
+      const result = await this.runWithTimeout(
+        `node --no-warnings "${scriptPath}"`,
+        { timeout, env, cwd: this.config.workDir },
+      );
+
+      // Parse output
+      let output: unknown = undefined;
+      try {
+        // Last line should be JSON result
+        const lines = result.stdout.trim().split('\n');
+        const lastLine = lines[lines.length - 1];
+        if (lastLine.startsWith('{')) {
+          output = JSON.parse(lastLine);
+        }
+      } catch {
+        output = result.stdout.trim();
+      }
+
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs: Date.now() - startTime,
+        timedOut: result.timedOut,
+        output,
+      };
+    } finally {
+      // Cleanup
+      try { fs.unlinkSync(scriptPath); } catch {}
+    }
+  }
+
+  /** Run multiple trials in parallel (for active experimentation) */
+  async runTrials(
+    codes: { id: string; code: string; input: Record<string, unknown> }[],
+    options?: { timeoutMs?: number },
+  ): Promise<Map<string, SandboxResult>> {
+    const results = new Map<string, SandboxResult>();
+    
+    // Run in parallel with a concurrency limit
+    const concurrency = Math.min(codes.length, os.cpus().length);
+    const chunks = this.chunkArray(codes, concurrency);
+
+    for (const chunk of chunks) {
+      const chunkResults = await Promise.all(
+        chunk.map(async ({ id, code, input }) => {
+          const result = await this.run(code, input, options);
+          return { id, result };
+        })
+      );
+      for (const { id, result } of chunkResults) {
+        results.set(id, result);
+      }
+    }
+
+    return results;
+  }
+
+  /** Clean up sandbox */
+  async destroy(): Promise<void> {
+    if (this.config.enabled && fs.existsSync(this.config.workDir)) {
+      try {
+        fs.rmSync(this.config.workDir, { recursive: true, force: true });
+      } catch {
+        console.warn('Failed to clean sandbox directory');
+      }
+    }
+  }
+
+  // ── Private ──
+
+  private wrapCode(code: string, input: Record<string, unknown>): string {
+    return `
+// Sandbox wrapper — generated by evolving-agent
+const __input = ${JSON.stringify(input)};
+
+// Skill code
+${code}
+
+// Execute if there's a main function
+(async () => {
+  try {
+    // Find the exported/default async function
+    const fn = typeof module !== 'undefined' && module.exports 
+      ? module.exports.default || module.exports
+      : typeof defaultExport !== 'undefined' ? defaultExport : undefined;
+    
+    if (typeof fn === 'function') {
+      const result = await fn(__input);
+      console.log(JSON.stringify(result));
+    } else {
+      // Try to find any async function in scope
+      console.log(JSON.stringify({ error: 'No callable function found in skill code' }));
+    }
+  } catch (err) {
+    console.log(JSON.stringify({ error: err.message }));
+  }
+})();
+`;
+  }
+
+  private async runWithTimeout(
+    command: string,
+    options: { timeout: number; env: Record<string, string>; cwd: string },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+    return new Promise((resolve) => {
+      const child = exec(command, {
+        timeout: options.timeout,
+        env: options.env,
+        cwd: options.cwd,
+        maxBuffer: 10 * 1024 * 1024, // 10MB
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+
+      child.stdout?.on('data', (data: string) => { stdout += data; });
+      child.stderr?.on('data', (data: string) => { stderr += data; });
+
+      child.on('exit', (code) => {
+        resolve({
+          exitCode: code ?? 1,
+          stdout,
+          stderr,
+          timedOut,
+        });
+      });
+
+      child.on('error', (err) => {
+        timedOut = err.message.includes('killed') || err.message.includes('ETIMEDOUT');
+        resolve({
+          exitCode: 1,
+          stdout,
+          stderr: err.message,
+          timedOut,
+        });
+      });
+    });
+  }
+
+  private async runDirect(
+    code: string,
+    input: Record<string, unknown>,
+  ): Promise<SandboxResult> {
+    // Direct execution (no sandbox) — for dev only
+    console.warn('⚠️  Running skill directly without sandbox isolation!');
+    
+    try {
+      // Simple eval — NOT safe for production
+      const fn = new Function('input', `
+        const module = { exports: {} };
+        ${code}
+        return module.exports.default || module.exports;
+      `);
+      const exportedFn = fn(input) as Function;
+      
+      if (typeof exportedFn === 'function') {
+        const output = await exportedFn(input);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(output),
+          stderr: '',
+          durationMs: 0,
+          timedOut: false,
+          output,
+        };
+      }
+      
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'No exported function found in skill code',
+        durationMs: 0,
+        timedOut: false,
+      };
+    } catch (err) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err),
+        durationMs: 0,
+        timedOut: false,
+      };
+    }
+  }
+
+  private chunkArray<T>(arr: T[], size: number): T[][] {
+    const chunks: T[][] = [];
+    for (let i = 0; i < arr.length; i += size) {
+      chunks.push(arr.slice(i, i + size));
+    }
+    return chunks;
+  }
+}
